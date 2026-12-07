@@ -3,18 +3,32 @@
 
 作业题目在 iframe 内，题干/选项可能是图片或自定义字体：
   - 每道题截取题目容器 -> 发给视觉模型 -> 解析 A/B/C/D -> 点选项；
-  - 全部答完点提交；
-  - 作业页可能触发雨课堂「安全核验」，工具不会绕过，会在有界面模式下等待你手动完成。
+  - 每答完一题点底部「提交」（雨课堂是逐题提交），并处理确认弹窗；
+  - 作业页可能触发雨课堂「安全核验」，自动按 起→1→2→3→终 曲线拖动完成。
+
+作业列表在独立标签页里操作，视频刷课可以同时在其它标签页继续。
 """
 from __future__ import annotations
 
 import base64
+import random
+import re
 import time
 from urllib.parse import urlsplit
 
+from .security import challenge_visible, solve_challenge
 from .state import normalize_url
 
 SAFE_TEXT = "安全核验"
+
+# 底部提交/确认控件是 div.rain-btn，不是 <button>
+_CLICKABLE = "button, .el-button, .rain-btn, [role=button]"
+_SUBMIT_TEXT_RE = re.compile(r"^(?:提交|交卷|保存并提交)")
+_GUARD_SELECTORS = (
+    ".homework-problem-change-guard__primary-action",
+    ".homework-problem-batch-submit__primary-action",
+    ".homework-problem-blank-submit__primary-action",
+)
 
 
 class HomeworkRunner:
@@ -24,19 +38,47 @@ class HomeworkRunner:
         self.log = app.log
         self.state = app.state
         self.solver = app.solver
-        self.page = app.session.page
+        self.page = None
         self.page_url = course_url
         self.course_url = normalize_url(course_url)
         parts = urlsplit(course_url)
         self.origin = f"{parts.scheme}://{parts.netloc}"
         self.classroom_id = classroom_id
         self.processed = 0
+        self.pump = None
 
     # ---------------- 入口 ----------------
-    def run(self) -> None:
+    def run(self, pump=None) -> None:
         if not self.solver.enabled:
             self.log.info("答题接口未启用，跳过作业（请填写 [answer] api_key）")
             return
+        self.pump = pump
+        context = self.app.session.context
+        if context is None:
+            self.log.warning("浏览器上下文不可用，跳过作业")
+            return
+        page = context.new_page()
+        page.set_default_timeout(20000)
+        page.on("dialog", self.app.session._on_dialog)
+        self.page = page
+        try:
+            self._run_items()
+        finally:
+            try:
+                page.close()
+            except Exception:
+                pass
+
+    def _pump(self) -> None:
+        if self.pump is None:
+            return
+        try:
+            self.pump()
+        except Exception:
+            pass
+
+    def _run_items(self) -> None:
+        self._pump()
         self._goto_course()
         self._open_homework_filter()
         items = self._read_items()
@@ -47,6 +89,7 @@ class HomeworkRunner:
             items = items[: self.settings.max_items]
         self.log.info(f"「未完成」列表中共有 {len(items)} 个作业待处理")
         for i, item in enumerate(items, 1):
+            self._pump()
             key = (item.get("key") or "").strip()
             if not key:
                 continue
@@ -169,6 +212,7 @@ class HomeworkRunner:
         frame = None
         try:
             self.log.info(f"打开作业页：{url}")
+            self._pump()
             page.goto(url, wait_until="domcontentloaded", timeout=60000)
             page.bring_to_front()
             frame = self._wait_exercise_frame(page)
@@ -210,11 +254,8 @@ class HomeworkRunner:
         try:
             return bool(
                 frame.evaluate(
-                    """() => {
-                      const btn = [...document.querySelectorAll('button')]
-                        .find(b => /提交/.test(b.innerText || ''));
-                      return !!(btn && (btn.innerText || '').trim() === '已提交');
-                    }"""
+                    """() => [...document.querySelectorAll('button, .el-button, .rain-btn')]
+                        .some(b => (b.innerText || '').trim() === '已提交')"""
                 )
             )
         except Exception:
@@ -222,6 +263,7 @@ class HomeworkRunner:
 
     def _wait_exercise_frame(self, page):
         for _ in range(60):
+            self._pump()
             for f in page.frames:
                 if "iframe-exercise" in (f.url or ""):
                     return f
@@ -231,6 +273,7 @@ class HomeworkRunner:
     def _wait_question_tabs(self, frame, page, timeout: float = 30.0) -> bool:
         deadline = time.time() + timeout
         while time.time() < deadline:
+            self._pump()
             try:
                 if int(frame.evaluate("() => document.querySelectorAll('.subject-item.J_order').length") or 0) > 0:
                     return True
@@ -241,6 +284,8 @@ class HomeworkRunner:
 
     # ---------------- 安全核验 ----------------
     def _security_visible(self, page, frame=None) -> bool:
+        if challenge_visible(page):
+            return True
         for ctx in (page, frame):
             if ctx is None:
                 continue
@@ -249,26 +294,23 @@ class HomeworkRunner:
                     return True
             except Exception:
                 pass
-        try:
-            el = page.locator("#homework-automation-risk-challenge").first
-            if el.count() > 0:
-                box = el.bounding_box()
-                if box and box.get("width", 0) > 10 and box.get("height", 0) > 10:
-                    return True
-        except Exception:
-            pass
         return False
 
     def _wait_security(self, page, frame=None, timeout: float = 300.0) -> bool:
         if not self._security_visible(page, frame):
             return True
-        if self.settings.headless:
-            self.log.error("作业页触发了雨课堂『安全核验』，无头模式无法完成；请用有界面模式运行作业答题")
-            return False
-        self.log.warning("检测到雨课堂『安全核验』：请在浏览器里完成拖动验证，完成后会自动继续（最多等 5 分钟）")
         page.bring_to_front()
+        self.log.warning("检测到雨课堂『安全核验』，自动按 起→1→2→3→终 曲线拖动…")
+        if solve_challenge(page, self.log, pump=self._pump):
+            self.log.info("安全核验已完成，继续")
+            return True
+        if self.settings.headless:
+            self.log.error("安全核验自动完成失败，无头模式无法人工处理；跳过本次作业")
+            return False
+        self.log.warning("安全核验自动完成失败：请在浏览器里手动拖动，完成后会自动继续（最多等 5 分钟）")
         deadline = time.time() + timeout
         while time.time() < deadline:
+            self._pump()
             if not self._security_visible(page, frame):
                 self.log.info("安全核验已完成，继续")
                 return True
@@ -287,13 +329,32 @@ class HomeworkRunner:
         problems: list[int] = []
 
         for i in range(tabs):
+            self._pump()
             switched = False
             for _attempt in range(3):
                 frame.evaluate(
                     "(i) => document.querySelectorAll('.subject-item.J_order')[i]?.click()",
                     i,
                 )
-                page.wait_for_timeout(700)
+                page.wait_for_timeout(500)
+                # 上一题答完未提交时，切题会弹「刚刚答完的习题还没有提交」→ 帮我提交
+                if self._confirm_guard(page, frame):
+                    prev = frame.evaluate(
+                        "() => [...document.querySelectorAll('.subject-item.J_order')].findIndex(t => t.classList.contains('active'))"
+                    )
+                    guard_deadline = time.time() + 6
+                    while time.time() < guard_deadline:
+                        self._pump()
+                        if self._confirm_guard(page, frame):
+                            page.wait_for_timeout(300)
+                            continue
+                        if int(prev or -1) >= 0 and frame.evaluate(
+                            "(i) => document.querySelectorAll('.subject-item.J_order')[i]?.classList.contains('primary')",
+                            int(prev),
+                        ):
+                            break
+                        page.wait_for_timeout(300)
+                    page.wait_for_timeout(300)
                 if self._wait_question_number(frame, page, i, 4):
                     switched = True
                     break
@@ -447,16 +508,125 @@ class HomeworkRunner:
         return True
 
     def _tab_submitted(self, frame, idx: int) -> bool:
+        """题号 class=primary 表示 my_count>0（已提交）。"""
         try:
             return bool(
                 frame.evaluate(
                     """(i) => {
                       const t = document.querySelectorAll('.subject-item.J_order')[i];
-                      return !!(t && t.querySelector('.status-container .icon-status.success'));
+                      if (!t) return false;
+                      if (t.classList.contains('primary')) return true;
+                      return !!t.querySelector('.status-container .icon-status.success');
                     }""",
                     idx,
                 )
             )
+        except Exception:
+            return False
+
+    @staticmethod
+    def _visible_locator(ctx, selector):
+        try:
+            loc = ctx.locator(selector)
+            for k in range(loc.count()):
+                item = loc.nth(k)
+                try:
+                    if item.is_visible():
+                        return item
+                except Exception:
+                    continue
+        except Exception:
+            pass
+        return None
+
+    def _confirm_guard(self, page, frame) -> bool:
+        """点掉「帮我提交 / 全部提交 / 确定」等确认弹窗。"""
+        for ctx in (frame, page):
+            if ctx is None:
+                continue
+            for selector in _GUARD_SELECTORS:
+                loc = self._visible_locator(ctx, selector)
+                if loc is not None:
+                    self._human_click(page, loc)
+                    page.wait_for_timeout(300)
+                    return True
+        return False
+
+    def _find_footer_submit(self, frame):
+        """底部提交按钮是 div.rain-btn（不是 button）。"""
+        candidates = (
+            ".problem-fixedbar .rain-btn, .student-problem-footer .rain-btn",
+            _CLICKABLE,
+        )
+        for selector in candidates:
+            try:
+                loc = frame.locator(selector)
+                for k in range(loc.count()):
+                    item = loc.nth(k)
+                    if not item.is_visible():
+                        continue
+                    text = (item.inner_text() or "").strip()
+                    if not _SUBMIT_TEXT_RE.match(text):
+                        continue
+                    cls = item.get_attribute("class") or ""
+                    if "disabled" in cls.split():
+                        continue
+                    try:
+                        if item.evaluate("el => !!el.closest('.el-dialog__wrapper')"):
+                            continue
+                    except Exception:
+                        pass
+                    return item
+            except Exception:
+                continue
+        return None
+
+    def _human_click(self, page, locator) -> bool:
+        """带移动轨迹、偏心点击，避免直接 center click。"""
+        try:
+            box = locator.bounding_box()
+        except Exception:
+            box = None
+        if not box or box.get("width", 0) < 4:
+            try:
+                locator.click()
+                return True
+            except Exception:
+                return False
+        x = box["x"] + box["width"] * random.uniform(0.35, 0.65)
+        y = box["y"] + box["height"] * random.uniform(0.35, 0.65)
+        sx = x - random.uniform(18, 42)
+        sy = y + random.uniform(-16, 16)
+        try:
+            page.mouse.move(sx, sy)
+            for k in range(1, 6):
+                t = k / 5
+                page.mouse.move(sx + (x - sx) * t, sy + (y - sy) * t + random.uniform(-1.2, 1.2))
+            page.wait_for_timeout(random.randint(30, 80))
+            page.mouse.down()
+            page.wait_for_timeout(random.randint(30, 60))
+            page.mouse.up()
+            return True
+        except Exception:
+            try:
+                locator.click()
+                return True
+            except Exception:
+                return False
+
+    def _trigger_change_submit(self, page, frame, idx: int) -> bool:
+        """找不到底部按钮时：切到相邻题触发「帮我提交」弹窗。"""
+        try:
+            count = int(frame.evaluate("() => document.querySelectorAll('.subject-item.J_order').length") or 0)
+            other = idx + 1 if idx + 1 < count else idx - 1
+            if other < 0:
+                return False
+            frame.evaluate(
+                "(i) => document.querySelectorAll('.subject-item.J_order')[i]?.click()",
+                other,
+            )
+            page.wait_for_timeout(500)
+            return self._confirm_guard(page, frame)
         except Exception:
             return False
 
@@ -466,44 +636,36 @@ class HomeworkRunner:
             return True
         if not self._wait_security(page, frame):
             return False
-        clicked = frame.evaluate(
-            """() => {
-              const b = [...document.querySelectorAll('button')]
-                .find(x => /提交/.test(x.innerText || '') && !x.disabled);
-              if (b) { b.click(); return true; }
-              return false;
-            }"""
-        )
-        if not clicked:
-            return self._tab_submitted(frame, idx)
-        page.wait_for_timeout(800)
-        if not self._wait_security(page, frame):
-            return False
-        # 可能弹出确认框
-        for _ in range(8):
-            confirmed = False
-            for ctx in (page, frame):
-                try:
-                    if ctx.evaluate(
-                        """() => {
-                          const bs = [...document.querySelectorAll('button')]
-                            .filter(b => /确定|确认/.test(b.innerText || '') && !b.disabled);
-                          if (bs.length) { bs[0].click(); return true; }
-                          return false;
-                        }"""
-                    ):
-                        confirmed = True
-                        break
-                except Exception:
-                    pass
-            if confirmed:
-                break
-            page.wait_for_timeout(300)
-        for _ in range(12):
+        if self._confirm_guard(page, frame):
+            page.wait_for_timeout(500)
             if self._tab_submitted(frame, idx):
                 return True
-            page.wait_for_timeout(400)
-        return False
+
+        target = None
+        for _ in range(12):
+            target = self._find_footer_submit(frame)
+            if target is not None:
+                break
+            self._pump()
+            page.wait_for_timeout(250)
+
+        if target is not None:
+            self._human_click(page, target)
+        else:
+            self.log.debug("未找到可用底部提交按钮，尝试用切题弹窗提交")
+            if not self._trigger_change_submit(page, frame, idx):
+                return self._tab_submitted(frame, idx)
+
+        deadline = time.time() + 9
+        while time.time() < deadline:
+            self._pump()
+            if self._tab_submitted(frame, idx):
+                return True
+            if self._confirm_guard(page, frame):
+                page.wait_for_timeout(400)
+                continue
+            page.wait_for_timeout(300)
+        return self._tab_submitted(frame, idx)
 
     def _wait_question_number(self, frame, page, idx: int, timeout: float = 6.0) -> bool:
         want = str(idx + 1)

@@ -134,6 +134,46 @@ MEDIA_STATUS = "() => window.__ykt ? window.__ykt.status() : {found: false}"
 MEDIA_SEEK_START = "() => window.__ykt ? window.__ykt.seekStart() : false"
 MEDIA_CLICK_SPEED = "(rate) => window.__ykt ? window.__ykt.clickSpeed(rate) : false"
 
+# 安全核验的 canvas 只把点位画在画布上（起/1/2/3/终），DOM 里读不到。
+# 包一层 fillText，把这些文字的绘制坐标记到 window.__yktCanvasText。
+# 只在 shadow root 属于安全核验组件时记录，不影响其他画布。
+CANVAS_TEXT_RECORDER = r"""
+(() => {
+  try {
+    const proto = CanvasRenderingContext2D.prototype;
+    if (proto.__yktTextPatched) return;
+    const orig = proto.fillText;
+    proto.fillText = function (text, x, y) {
+      try {
+        const canvas = this.canvas;
+        const root = canvas && canvas.getRootNode ? canvas.getRootNode() : null;
+        const host = root && root.host;
+        if (host && host.id === 'homework-automation-risk-challenge') {
+          const win = (canvas.ownerDocument && canvas.ownerDocument.defaultView) || window;
+          const log = win.__yktCanvasText || (win.__yktCanvasText = []);
+          const rect = canvas.getBoundingClientRect();
+          log.push({
+            t: String(text),
+            x: Number(x),
+            y: Number(y),
+            w: Number(canvas.width) || 0,
+            h: Number(canvas.height) || 0,
+            left: Number(rect.left) || 0,
+            top: Number(rect.top) || 0,
+            cw: Number(rect.width) || 0,
+            ch: Number(rect.height) || 0,
+            ts: Date.now()
+          });
+          if (log.length > 240) log.splice(0, log.length - 240);
+        }
+      } catch (e) {}
+      return orig.apply(this, arguments);
+    };
+    proto.__yktTextPatched = true;
+  } catch (e) {}
+})();
+"""
+
 # 判断学习进度文本是否完成
 IS_PROGRESS_DONE = r"""
 (text) => {

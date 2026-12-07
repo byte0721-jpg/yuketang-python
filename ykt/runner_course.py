@@ -7,6 +7,7 @@
   → 进入视频先看完成度：已完成则跳过；未完成则从 00:00 完整播放
   → 播完检测完成度；未完成则整段重播一次
   → 同一个标签页继续下一个视频
+  → 视频处理完后切到「图文」筛选：逐个打开图文页（进入即标记已读）
 """
 from __future__ import annotations
 
@@ -21,6 +22,7 @@ from .runner import RunnerBase, normalize_url
 
 TAB_TEXT = "未完成"
 VIDEO_TEXT = "视频"
+GRAPHIC_TEXT = "图文"
 
 
 def has_unfinished_tab(page) -> bool:
@@ -63,30 +65,27 @@ class UnfinishedCourseRunner(RunnerBase):
             self._run_homework()
             return
         self._goto_course()
-        self._open_unfinished()
-        items = self._read_items()
+        self._open_unfinished(VIDEO_TEXT)
+        items = self._read_items(VIDEO_TEXT)
         self.log.info(f"「未完成」列表中共有 {len(items)} 个视频待完成")
 
-        queue: list[dict] = []
-        for item in items:
-            key = item.get("key")
-            if not key:
-                continue
-            ukey = f"U|{key}"
-            if self.state.has_failed(self.course_url, ukey):
-                self.log.debug(f"跳过此前失败项：{item.get('title')}")
-                continue
-            if self.state.attempts(self.course_url, ukey) >= self.settings.replay_attempts:
-                self.log.debug(f"跳过已用完重播次数：{item.get('title')}")
-                continue
-            queue.append(item)
+        # 「未完成」列表本身就是实时状态：不再用上次运行留下的 attempts/failed 跳过。
+        # 否则视频数少于标签页数时，旧记录会让所有条目被跳过，看起来像“检测到视频却不刷”。
+        queue = [item for item in items if item.get("key")]
         if self.settings.max_items and self.settings.max_items > 0:
             queue = queue[: self.settings.max_items]
-        if not queue:
-            self.log.info("没有需要处理的视频")
-            self._run_homework()
-            return
 
+        homework_done = False
+        if queue:
+            homework_done = self._run_videos(queue)
+        else:
+            self.log.info("没有需要处理的视频")
+
+        self._run_graphic()
+        if not homework_done:
+            self._run_homework()
+
+    def _run_videos(self, queue: list[dict]) -> bool:
         count = min(self.workers_count, len(queue))
         self.log.info(f"启动 {count} 个并行标签页开始刷课")
         context = self.session.context
@@ -99,18 +98,34 @@ class UnfinishedCourseRunner(RunnerBase):
             workers.append(Worker(index=i + 1, page=page))
 
         next_index = 0
+
+        def pump() -> None:
+            nonlocal next_index
+            for w in workers:
+                if w.phase == "idle" and next_index < len(queue):
+                    item = queue[next_index]
+                    next_index += 1
+                    self._assign(w, item)
+                try:
+                    self._step(w)
+                except Exception as exc:  # noqa: BLE001
+                    self.log.warning(f"[W{w.index}] 处理异常：{exc}")
+                    self._finish(w, mark_failed=False)
+
+        homework_done = False
         try:
+            # 先把首批视频点开，再另开标签页做作业；pump 让视频在作业期间继续推进
+            for _ in range(20):
+                pump()
+                if any(w.phase == "playing" for w in workers) or next_index >= len(queue):
+                    break
+                self.page.wait_for_timeout(500)
+            if self._homework_enabled():
+                self.log.info("视频已在播放，另开标签页并行处理作业")
+                self._run_homework(pump)
+                homework_done = True
             while True:
-                for w in workers:
-                    if w.phase == "idle" and next_index < len(queue):
-                        item = queue[next_index]
-                        next_index += 1
-                        self._assign(w, item)
-                    try:
-                        self._step(w)
-                    except Exception as exc:  # noqa: BLE001
-                        self.log.warning(f"[W{w.index}] 处理异常：{exc}")
-                        self._finish(w, mark_failed=False)
+                pump()
                 if next_index >= len(queue) and all(w.phase in ("idle", "done") for w in workers):
                     break
                 self.page.wait_for_timeout(400)
@@ -126,9 +141,12 @@ class UnfinishedCourseRunner(RunnerBase):
                 except Exception:
                     pass
         self.log.info("本课程未完成视频处理结束")
-        self._run_homework()
+        return homework_done
 
-    def _run_homework(self) -> None:
+    def _homework_enabled(self) -> bool:
+        return bool(getattr(self.settings, "answer_homework", True)) and self.solver.enabled
+
+    def _run_homework(self, pump=None) -> None:
         if not getattr(self.settings, "answer_homework", True):
             self.log.info("已关闭作业答题（--no-homework）")
             return
@@ -138,19 +156,69 @@ class UnfinishedCourseRunner(RunnerBase):
         from .runner_homework import HomeworkRunner
 
         self.log.info("开始处理「未完成 → 作业」")
-        HomeworkRunner(self.app, self.page_url, self.classroom_id).run()
+        try:
+            HomeworkRunner(self.app, self.page_url, self.classroom_id).run(pump=pump)
+        except Exception as exc:  # noqa: BLE001
+            self.log.exception(f"作业处理失败，继续刷视频：{exc}")
+
+    # ---------------- 图文 ----------------
+    def _run_graphic(self) -> None:
+        """图文不需要播放：打开 ai-workspace 的 graph 页即标记已读。"""
+        if not self._reload_unfinished(GRAPHIC_TEXT):
+            self.log.info("当前课程没有「图文」筛选，跳过图文")
+            return
+        items = self._read_items(GRAPHIC_TEXT)
+        self.log.info(f"「未完成」列表中共有 {len(items)} 个图文待完成")
+        if not items:
+            return
+
+        context = self.session.context
+        assert context is not None
+        page = context.new_page()
+        page.set_default_timeout(20000)
+        page.on("dialog", self.session._on_dialog)
+        opened = 0
+        try:
+            for i, item in enumerate(items, 1):
+                url = self._graph_url(item)
+                title = item.get("title") or item.get("key") or "图文"
+                if not url:
+                    self.log.warning(f"[G {i}/{len(items)}] 无法构造图文地址，跳过：{title}")
+                    continue
+                self.log.info(f"[G {i}/{len(items)}] 打开图文：{title}")
+                try:
+                    page.goto(url, wait_until="domcontentloaded", timeout=60000)
+                    page.wait_for_timeout(2500)
+                    opened += 1
+                except Exception as exc:  # noqa: BLE001
+                    self.log.warning(f"[G {i}/{len(items)}] 打开图文失败：{exc}")
+        finally:
+            try:
+                page.close()
+            except Exception:
+                pass
+
+        if not opened:
+            return
+        # 以「未完成」列表为准复核；进入图文页后平台会自行标记已读
+        try:
+            if self._reload_unfinished(GRAPHIC_TEXT):
+                remaining = self._read_items(GRAPHIC_TEXT)
+                if remaining:
+                    titles = "、".join(
+                        (x.get("title") or x.get("key") or "") for x in remaining[:5]
+                    )
+                    self.log.warning(f"仍有 {len(remaining)} 个图文未完成：{titles}")
+                else:
+                    self.log.info("图文已全部完成")
+        except Exception as exc:  # noqa: BLE001
+            self.log.warning(f"复核图文完成度失败：{exc}")
 
     # ---------------- 课程页 / 列表 ----------------
     @staticmethod
     def _parse_classroom(url: str) -> str:
         m = re.search(r"/studentLog/(\d+)", url) or re.search(r"[?&]classroom_id=(\d+)", url)
         return m.group(1) if m else ""
-
-    def _course_url_with_tab(self) -> str:
-        url = self.page_url
-        if "tab=" in url:
-            return re.sub(r"([?&])tab=[^&]*", r"\1tab=unfinished", url)
-        return url + ("&" if "?" in url else "?") + "tab=unfinished"
 
     def _goto_course(self) -> None:
         try:
@@ -163,7 +231,7 @@ class UnfinishedCourseRunner(RunnerBase):
         if not has_unfinished_tab(self.page):
             raise RuntimeError("当前课程页没有「未完成」标签，请确认页面版本")
 
-    def _open_unfinished(self) -> None:
+    def _open_unfinished(self, filter_text: str = VIDEO_TEXT) -> bool:
         try:
             tab = self.page.locator(".rain-tabs__nav-item").filter(has_text=TAB_TEXT).first
             if tab.count() > 0:
@@ -179,7 +247,6 @@ class UnfinishedCourseRunner(RunnerBase):
                 self.page.wait_for_timeout(600)
         except Exception:
             pass
-        self._select_video_filter()
         for _ in range(12):
             try:
                 if self.page.locator(".unfinished-study__type-tab").first.count() > 0:
@@ -187,37 +254,45 @@ class UnfinishedCourseRunner(RunnerBase):
             except Exception:
                 pass
             self.page.wait_for_timeout(500)
+        return self._select_type_filter(filter_text)
 
-    def _select_video_filter(self) -> None:
+    def _select_type_filter(self, filter_text: str) -> bool:
         for _ in range(8):
             try:
                 tabs = self.page.locator(".unfinished-study__type-tab")
+                if tabs.count() == 0:
+                    self.page.wait_for_timeout(500)
+                    continue
                 for i in range(tabs.count()):
                     tab = tabs.nth(i)
-                    text = (tab.inner_text() or "").strip()
-                    if VIDEO_TEXT in text:
-                        if "unfinished-study__type-tab--active" not in (tab.get_attribute("class") or ""):
-                            tab.click()
-                            self.page.wait_for_timeout(1000)
-                        # 确认真的切到了视频筛选，别把作业当成视频刷
-                        active = self.page.locator(".unfinished-study__type-tab--active").first
-                        if active.count() > 0 and VIDEO_TEXT in (active.inner_text() or ""):
-                            return
+                    if filter_text not in (tab.inner_text() or ""):
+                        continue
+                    if "unfinished-study__type-tab--active" not in (tab.get_attribute("class") or ""):
+                        tab.click()
+                        self.page.wait_for_timeout(1000)
+                    # 确认筛选真的切过去了，别把其它类型当成当前类型处理
+                    active = self.page.locator(".unfinished-study__type-tab--active").first
+                    if active.count() > 0 and filter_text in (active.inner_text() or ""):
+                        return True
+                # 筛选栏已渲染但没有该类型：这门课没有这一类未完成项
+                return False
             except Exception as exc:  # noqa: BLE001
-                self.log.debug(f"选择视频筛选失败：{exc}")
+                self.log.debug(f"选择「{filter_text}」筛选失败：{exc}")
             self.page.wait_for_timeout(800)
-        self.log.warning("未能确认切换到「视频」筛选，请检查页面")
+        self.log.warning(f"未能确认切换到「{filter_text}」筛选，请检查页面")
+        return False
 
-    def _ensure_unfinished(self) -> None:
+    def _reload_unfinished(self, filter_text: str = VIDEO_TEXT) -> bool:
+        """重新加载课程页再切到指定筛选，拿到平台最新的未完成列表。"""
         try:
-            if "/v2/web/studentLog/" not in (self.page.url or "") or not has_unfinished_tab(self.page):
-                self.page.goto(self._course_url_with_tab(), wait_until="domcontentloaded")
-                self.page.wait_for_timeout(2500)
-            self._open_unfinished()
+            self.page.goto(self.page_url, wait_until="domcontentloaded")
+            self.page.wait_for_timeout(3000)
+            return self._open_unfinished(filter_text)
         except Exception as exc:  # noqa: BLE001
-            self.log.warning(f"刷新未完成列表失败：{exc}")
+            self.log.warning(f"重新加载未完成列表失败：{exc}")
+            return False
 
-    def _read_items(self) -> list[dict]:
+    def _read_items(self, filter_text: str = VIDEO_TEXT) -> list[dict]:
         for _ in range(3):
             try:
                 self.page.evaluate(
@@ -240,15 +315,21 @@ class UnfinishedCourseRunner(RunnerBase):
         except Exception as exc:  # noqa: BLE001
             self.log.warning(f"读取未完成列表失败：{exc}")
             return []
-        # 只保留视频，防止页面还停留在作业筛选时把作业塞进视频队列
-        return [x for x in items if VIDEO_TEXT in (x.get("type") or "")]
+        # 只保留当前筛选类型，防止页面还停留在其它筛选时把条目塞进队列
+        return [x for x in items if filter_text in (x.get("type") or "")]
 
-    # ---------------- 视频地址 / 完成度 ----------------
+    # ---------------- 视频 / 图文地址 ----------------
     def _video_url(self, item: dict) -> str | None:
         key = (item.get("key") or "").strip()
         if not key or not self.classroom_id:
             return None
         return f"{self.origin}/ai-workspace/lms-graph/{self.classroom_id}/video/{key}?is_chapter=1"
+
+    def _graph_url(self, item: dict) -> str | None:
+        key = (item.get("key") or "").strip()
+        if not key or not self.classroom_id:
+            return None
+        return f"{self.origin}/ai-workspace/lms-graph/{self.classroom_id}/graph/{key}?is_chapter=1"
 
     def _is_done(self, page) -> bool:
         try:
@@ -266,7 +347,8 @@ class UnfinishedCourseRunner(RunnerBase):
             return
         w.item = item
         w.url = url
-        w.attempts = self.state.attempts(self.course_url, f"U|{item['key']}")
+        # 「未完成」列表每轮都重新读取，重播次数只按本轮计算，避免旧 attempts 把条目录成“已用完”而跳过
+        w.attempts = 0
         w.load_retries = 0
         self.log.info(f"[W{w.index}] 开始：{item.get('title')}（列表状态 {item.get('status') or '未完成'}）")
         self._load(w, use_nav=True)
@@ -317,7 +399,6 @@ class UnfinishedCourseRunner(RunnerBase):
                     return
                 # 要求：进入视频先看状态；未完成则直接从 0 开始完整播放
                 w.attempts += 1
-                self.state.add_attempt(self.course_url, f"U|{w.item['key']}")
                 w.player.seek_start()
                 w.player.start()
                 w.phase = "playing"

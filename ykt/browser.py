@@ -13,6 +13,7 @@ from pathlib import Path
 from playwright.sync_api import BrowserContext, Page, TimeoutError as PWTimeoutError, sync_playwright
 
 from .config import Settings, start_url
+from .js import CANVAS_TEXT_RECORDER
 
 LOGIN_URL_MARKERS = ("/login", "/passport", "/web?next=", "/web/?next=", "type=3")
 COURSE_PAGE_SELECTORS = (".logs-list", ".viewContainer", ".leaf-detail", ".nav-item-leaf-box")
@@ -23,7 +24,7 @@ def is_login_url(url: str) -> bool:
 
 INIT_SCRIPT = """
 Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
-"""
+""" + CANVAS_TEXT_RECORDER
 
 
 class BrowserSession:
@@ -55,6 +56,10 @@ class BrowserSession:
             "--disable-blink-features=AutomationControlled",
             "--no-first-run",
             "--no-default-browser-check",
+            # 视频标签页在后台，作业在前台标签页进行时也要继续播放/计时
+            "--disable-background-timer-throttling",
+            "--disable-backgrounding-occluded-windows",
+            "--disable-renderer-backgrounding",
         ]
         if s.mute:
             args.append("--mute-audio")
